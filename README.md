@@ -43,4 +43,4 @@ diff /tmp/out/<case>.out <expected>.out
 ```
 
 Public examples in the kit all pass; the 20-case practice test runs in
-~0.13 s on one CPU locally (cap 1.6 s).
+~0.05 s on one CPU locally (cap 1.6 s).

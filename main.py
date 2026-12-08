@@ -7,13 +7,27 @@ standard output is not read, so all I/O goes through those files.
 
 Per case the solver picks the cheapest exact method among:
   * all-fit       — total usable weight <= W: answer is the value sum
-  * DP capacities — when n * W is small
-  * DP values     — when n * total-value is small
-  * meet-in-the-middle — when n <= 34
-  * Pareto frontier — fallback (per the rules every case meets one of the
-    four bounds above, so this should never be needed)
+  * SWAR packed DP over capacities — lanes of dp[] packed into one big
+    int; one item costs ~12 bigint ops instead of W Python-level steps
+  * SWAR packed DP over values — same trick for min-weight-per-value
+  * list-comprehension DP over capacities / values (fallback for shapes
+    where packing loses: tiny W with tiny n)
+  * meet-in-the-middle — when n <= 34, with dominance-pruned halves
+  * Pareto frontier — exact fallback (per the rules every case meets one
+    of the four bounds, so this should never be needed)
 Zero-weight items are always taken; overweight and zero-value items are
-dropped before solving. Dominated items are removed first.
+dropped before solving.
+
+SWAR packing, per case: lane w holds a DP value in KB value bits plus one
+guard bit (lane width L = KB+1). Adding an item shifts the packed int by
+wt lanes and adds the item's value to every lane at once; the per-lane
+max (or min) is a SWAR compare: d = (x|H) - y has its guard bit set
+exactly where x >= y, and sel = (d&H) - ((d&H)>>KB) expands those guard
+bits into full-lane masks. No lane ever overflows: a candidate
+dp[w-wt] + val is a subset of all usable items, hence < 2**KB, and the
+same holds for mn[v-val] + wt with KB sized from total weight + max
+weight. Lanes below the shift hold 0 (max: identity) or INF (min:
+unreachable, OR-ed in explicitly).
 """
 
 import os
@@ -22,6 +36,72 @@ from bisect import bisect_right
 INF = float("inf")
 
 
+# ---------------------------------------------------------------- packed DP
+def _pack_setup(nlanes, KB):
+    """(R, H, LANEMASK) for nlanes lanes of KB value bits + 1 guard bit."""
+    L = KB + 1
+    R = ((1 << (nlanes * L)) - 1) // ((1 << L) - 1)
+    H = R << KB
+    LANEMASK = R * ((1 << KB) - 1)
+    return R, H, LANEMASK
+
+
+def packed_dp_cap(items, W, total_value):
+    """Max value with capacity W, SWAR packed. items: (weight>=1, value>=1)."""
+    KB = total_value.bit_length()
+    L = KB + 1
+    R, H, LANEMASK = _pack_setup(W + 1, KB)
+    dp = 0
+    for wt, val in items:
+        # (dp[w] + val) <= total_value for every lane: dp[w] uses processed
+        # items only, total_value sums ALL usable items, so no lane
+        # overflows; the shift moves lane w to w+wt, zeroing lanes < wt.
+        cand = (dp + val * R) << (wt * L)
+        d = (dp | H) - cand
+        m = d & H
+        sel = m - (m >> KB)
+        dp = (dp & sel) | (cand & (LANEMASK ^ sel))
+    return (dp >> (W * L)) & ((1 << KB) - 1)
+
+
+def packed_dp_val(items, W, total_value, total_weight):
+    """Min weight per value, SWAR packed; answer = max value whose min
+    weight fits in W. items: (weight>=1, value>=1)."""
+    maxwt = 0
+    for w, _ in items:
+        if w > maxwt:
+            maxwt = w
+    KB = (total_weight + maxwt).bit_length()
+    L = KB + 1
+    R, H, LANEMASK = _pack_setup(total_value + 1, KB)
+    INF = total_weight
+    INFPACK = INF * R  # INF in every lane
+    mn = INFPACK ^ INF  # INF in lanes 1.., 0 in lane 0
+    for wt, val in items:
+        s = val * L
+        # (mn[v] + wt) <= total_weight + maxwt < 2**KB for every lane, so
+        # no lane overflows; the shift moves lane v to v+val, zeroing
+        # lanes < val, whose candidate is INF (OR-ed in: 0 would win
+        # every min and corrupt the table).
+        cand = (mn + wt * R) << s
+        cand |= INFPACK & ((1 << s) - 1)
+        d = (mn | H) - cand
+        m = d & H
+        sel = m - (m >> KB)
+        # min: take cand where mn >= cand
+        mn = (cand & sel) | (mn & (LANEMASK ^ sel))
+    # Largest value v with mn[v] <= W: build the fit mask and read its
+    # topmost set lane.
+    T = W * R
+    d = (T | H) - mn
+    m = d & H
+    sel = m - (m >> KB)
+    if not sel:
+        return 0
+    return (sel.bit_length() - 1) // L
+
+
+# ------------------------------------------------------- list-comprehension DP
 def dp_capacities(items, W):
     """Max value with capacity W. items: (weight>=1, value>=1).
 
@@ -85,10 +165,42 @@ def dp_values(items, W, total_value):
     return 0
 
 
+# ------------------------------------------------------------------- MITM
 def _subsets(part, W):
+    """All Pareto-optimal (weight, value) subset pairs of part.
+
+    Builds the frontier item by item: after each item, merge the old
+    frontier with its shifted copy (both sorted by weight) and drop
+    dominated pairs (a pair is dropped when a lighter-or-equal pair has
+    at least its value — any completion of the dropped pair applies to
+    the dominating pair with no more weight and no less value). The
+    frontier stays tiny on real data (tens of points), which makes this
+    ~100x faster than enumerating all 2**(n/2) subsets.
+    """
     subs = [(0, 0)]
     for wt, val in part:
-        subs += [(w + wt, v + val) for w, v in subs if w + wt <= W]
+        new = [(w + wt, v + val) for w, v in subs if w + wt <= W]
+        merged = []
+        i = j = 0
+        ls, ln = len(subs), len(new)
+        while i < ls and j < ln:
+            if subs[i][0] <= new[j][0]:
+                merged.append(subs[i])
+                i += 1
+            else:
+                merged.append(new[j])
+                j += 1
+        if i < ls:
+            merged.extend(subs[i:])
+        if j < ln:
+            merged.extend(new[j:])
+        pruned = []
+        best = -1
+        for w, v in merged:
+            if v > best:
+                best = v
+                pruned.append((w, v))
+        subs = pruned
     return subs
 
 
@@ -97,15 +209,8 @@ def meet_in_middle(items, W):
     half = n // 2
     left = _subsets(items[:half], W)
     right = _subsets(items[half:], W)
-    right.sort()
-    rw = []
-    rv = []
-    best = -1
-    for w, v in right:
-        if v > best:
-            best = v
-            rw.append(w)
-            rv.append(v)
+    rw = [w for w, _ in right]
+    rv = [v for _, v in right]
     ans = 0
     for w, v in left:
         i = bisect_right(rw, W - w) - 1
@@ -147,6 +252,7 @@ def pareto_frontier(items, W):
     return fr[-1][1] if fr else 0
 
 
+# ------------------------------------------------------------- per-case solve
 def solve_case(pairs, W):
     """pairs: list of (weight, value) as read. Returns max total value."""
     base = 0
@@ -177,13 +283,32 @@ def solve_case(pairs, W):
     # except the provably safe cases handled above.
     n = len(usable)
 
-    # Pick the cheapest exact method.
-    c_cap = n * (W + 1) if W <= 2_000_000 else INF
-    c_val = n * (total_v + 1) if total_v <= 2_000_000 else INF
-    c_mitm = (1 << (n // 2 + 1)) * 6 if n <= 34 else INF
-    if c_cap <= c_val and c_cap <= c_mitm:
+    # Estimated costs in microseconds (measured on 1 CPU, Python 3.12):
+    #   list-comp DP  ~ n * dim * 0.055 + n * 0.5 (dim = W or total value)
+    #   packed DP     ~ setup(bits * 0.0007) + n * (0.3 + bits * 0.0004)
+    #   MITM (pruned frontiers) ~ 2**(n/2) * 0.5 + n * 10: deliberately
+    #   conservative — on adversarial data (perfectly correlated weights
+    #   and values) the pruned frontier can grow toward 2**(n/2), so the
+    #   packed DP is preferred whenever it is remotely competitive; MITM
+    #   is then chosen only where packing cannot run or is clearly dearer.
+    kb_cap = total_v.bit_length()
+    bits_cap = (W + 1) * (kb_cap + 1)
+    c_packed_cap = bits_cap * 0.0007 + n * (0.3 + bits_cap * 0.0004)
+    c_list_cap = n * (0.5 + (W + 1) * 0.055)
+    kb_val = (total_w + max(w for w, _ in usable)).bit_length()
+    bits_val = (total_v + 1) * (kb_val + 1)
+    c_packed_val = bits_val * 0.0007 + n * (0.3 + bits_val * 0.0004)
+    c_list_val = n * (0.5 + (total_v + 1) * 0.055)
+    c_mitm = (1 << (n // 2)) * 0.5 + n * 10 if n <= 34 else INF
+
+    best = min(c_packed_cap, c_list_cap, c_packed_val, c_list_val, c_mitm)
+    if best == c_packed_cap and W <= 2_000_000:
+        return base + packed_dp_cap(usable, W, total_v)
+    if best == c_list_cap and W <= 2_000_000:
         return base + dp_capacities(usable, W)
-    if c_val <= c_mitm:
+    if best == c_packed_val and total_v <= 2_000_000:
+        return base + packed_dp_val(usable, W, total_v, total_w)
+    if best == c_list_val and total_v <= 2_000_000:
         return base + dp_values(usable, W, total_v)
     if c_mitm != INF:
         return base + meet_in_middle(usable, W)
